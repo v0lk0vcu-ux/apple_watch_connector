@@ -1,4 +1,4 @@
-name: Build Windows Desktop (Release)
+name: Build Windows Desktop (Core + Optional Assets)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # Para crear el Release
+  contents: write
 
 jobs:
   build-windows:
@@ -32,7 +32,7 @@ jobs:
         with:
           flutter-version: '3.47.4'
           channel: 'stable'
-          cache: true
+          cache: false   # Evita el post-job de 1h guardando caché innecesaria
 
       - name: Set up Rust 1.98.1
         uses: dtolnay/rust-toolchain@1.98.1
@@ -45,76 +45,79 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Verify toolchain versions (matches tested combo)
-        shell: pwsh
-        run: |
-          flutter --version
-          dart --version
-          rustc --version
-          cargo --version
-          java -version
-          javac -version
-          python --version
-
       - name: Enable Windows desktop support
         run: flutter config --enable-windows-desktop
 
-      - name: Get Flutter dependencies (lockfile enforced)
+      - name: Get Flutter dependencies
         working-directory: apple-watch-companion
         run: flutter pub get
 
       - name: Build Windows (Rust HCI broker + Java engine + Flutter)
         run: python tools/build.py windows
 
-      - name: Inspect bundle size breakdown
+      - name: Split heavy watch-face assets from core bundle
         shell: pwsh
         run: |
           $bundle = "apple-watch-companion\build\windows\x64\runner\Release"
-          Write-Host "=== Bundle breakdown by extension ==="
-          Get-ChildItem -Recurse -File $bundle |
-            Group-Object Extension |
-            Sort-Object { ($_.Group | Measure-Object Length -Sum).Sum } -Descending |
-            ForEach-Object {
-              "{0,-10} {1,5} files  {2,8} MB" -f $_.Name, $_.Count,
-                [math]::Round(($_.Group | Measure-Object Length -Sum).Sum/1MB, 2)
-            }
-          $total = (Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum).Sum
-          Write-Host ("Total bundle: {0} MB" -f [math]::Round($total/1MB, 2))
+          $assetsStage = "optional-assets-stage"
+          $bundleFull = (Resolve-Path $bundle).Path
 
-      - name: Strip debug symbols (.pdb) to reduce weight
-        shell: pwsh
-        run: |
-          $src = "apple-watch-companion\build\windows\x64\runner\Release"
-          $pdbs = @(Get-ChildItem -Recurse -File $src -Include *.pdb -ErrorAction SilentlyContinue)
-          if ($pdbs.Count -gt 0) {
-            $before = (Get-ChildItem -Recurse -File $src | Measure-Object Length -Sum).Sum
-            $pdbs | Remove-Item -Force
-            $after = (Get-ChildItem -Recurse -File $src | Measure-Object Length -Sum).Sum
-            Write-Host ("Removed {0} PDB files, saved {1} MB" -f $pdbs.Count, [math]::Round(($before-$after)/1MB,2))
-          } else {
-            Write-Host "No PDB files found (release build is already clean)"
+          if (Test-Path $assetsStage) { Remove-Item $assetsStage -Recurse -Force }
+          New-Item -ItemType Directory -Force $assetsStage | Out-Null
+
+          # Extensiones pesadas ya comprimidas (webp/nfp/nfc/nfpm)
+          $heavyExts = @('.webp', '.nfp', '.nfc', '.nfpm')
+          $movedCount = 0
+          $movedBytes = 0
+
+          Get-ChildItem -Path $bundle -Recurse -File | ForEach-Object {
+            if ($heavyExts -contains $_.Extension.ToLowerInvariant()) {
+              $rel = $_.FullName.Substring($bundleFull.Length).TrimStart('\')
+              $dest = Join-Path $assetsStage $rel
+              New-Item -ItemType Directory -Force (Split-Path $dest -Parent) | Out-Null
+              $movedBytes += $_.Length
+              Move-Item -LiteralPath $_.FullName -Destination $dest -Force
+              $movedCount++
+            }
           }
 
-      - name: Compress with maximum Deflate (7-Zip)
+          Write-Host ("Moved {0} asset files ({1} MB) to optional assets stage" -f $movedCount, [math]::Round($movedBytes/1MB, 2))
+
+          $coreBytes = (Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum).Sum
+          $assetsBytes = (Get-ChildItem -Recurse -File $assetsStage | Measure-Object Length -Sum).Sum
+          Write-Host ("Core bundle: {0} MB" -f [math]::Round($coreBytes/1MB, 2))
+          Write-Host ("Optional assets: {0} MB" -f [math]::Round($assetsBytes/1MB, 2))
+
+      - name: Compress Core app (fast/balanced)
         shell: pwsh
         run: |
-          $src = "apple-watch-companion\build\windows\x64\runner\Release"
+          $bundle = "apple-watch-companion\build\windows\x64\runner\Release"
           $out = "apple-watch-companion-windows-x64.zip"
           if (Test-Path $out) { Remove-Item $out -Force }
-          Write-Host "Compressing with 7-Zip (Deflate max settings)..."
-          7z a -tzip -mx=9 -mm=Deflate -mfb=258 -mpass=15 $out "$src\*" | Out-Null
-          if ($LASTEXITCODE -ne 0) { Write-Error "7z failed"; exit 1 }
-          $size = (Get-Item $out).Length
-          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
-          Write-Host ("ZIP size:   {0} MB" -f [math]::Round($size/1MB, 2))
-          Write-Host ("SHA256:     {0}" -f $hash)
+          # -mx=5 es rápido y suficiente para binarios/DLLs/JRE
+          7z a -tzip -mx=5 $out "$bundle\*" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z core failed"; exit 1 }
+          Write-Host ("Core ZIP: {0} MB" -f [math]::Round((Get-Item $out).Length/1MB, 2))
 
-      - name: Upload artifact
+      - name: Compress Optional Assets (fast, already-compressed webp)
+        shell: pwsh
+        run: |
+          $stage = "optional-assets-stage"
+          $out = "apple-watch-companion-optional-assets.zip"
+          if (Test-Path $out) { Remove-Item $out -Force }
+          # -mx=1/3 evita quemar CPU en WebP ya comprimido
+          7z a -tzip -mx=1 $out "$stage\*" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z assets failed"; exit 1 }
+          Write-Host ("Optional assets ZIP: {0} MB" -f [math]::Round((Get-Item $out).Length/1MB, 2))
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: apple-watch-companion-windows
-          path: apple-watch-companion-windows-x64.zip
-          compression-level: 0   # Ya está comprimido, no re-comprimir
+          name: windows-build-split
+          path: |
+            apple-watch-companion-windows-x64.zip
+            apple-watch-companion-optional-assets.zip
+          compression-level: 0
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -122,5 +125,17 @@ jobs:
         with:
           tag_name: v${{ github.run_number }}
           name: "Windows Build v${{ github.run_number }}"
-          generate_release_notes: true
-          files: apple-watch-companion-windows-x64.zip
+          body: |
+            ## Windows Build v${{ github.run_number }}
+
+            ### Descarga / Download
+            1. **Obligatorio**: `apple-watch-companion-windows-x64.zip` (aplicación core, ligera).
+            2. **Opcional**: `apple-watch-companion-optional-assets.zip` (catálogo de esferas: .webp/.nfp/.nfc).
+
+            ### Cómo usar / How to run
+            - Extrae el ZIP core en una carpeta y ejecuta `apple_watch_companion.exe`.
+            - Para usar el catálogo de esferas, extrae también `optional-assets.zip` **en esa misma carpeta** (fusionando `data\flutter_assets\...`).
+            - Emparejamiento, salud, Bluetooth y ajustes funcionan sin el ZIP opcional.
+          files: |
+            apple-watch-companion-windows-x64.zip
+            apple-watch-companion-optional-assets.zip
