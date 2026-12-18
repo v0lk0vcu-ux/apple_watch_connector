@@ -1,24 +1,7 @@
-name: Descarga selectiva (sin compilar)
+name: Descargar código sin esferas
 
 on:
   workflow_dispatch:
-    inputs:
-      include_watch_faces:
-        description: "Incluir esferas (.webp/.nfp/.nfc/.nfpm)"
-        type: boolean
-        default: false
-      include_tools:
-        description: "Incluir carpeta tools/"
-        type: boolean
-        default: true
-      include_android:
-        description: "Incluir apple-watch-bridge/ (Android)"
-        type: boolean
-        default: false
-      include_research:
-        description: "Incluir research-tools/ y firmware/"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -27,25 +10,20 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Borrar carpetas/extensions no deseadas
-        shell: bash
+      - name: Eliminar solo las esferas pesadas
         run: |
-          [ "${{ inputs.include_android }}" = "false" ] && rm -rf apple-watch-bridge
-          [ "${{ inputs.include_research }}" = "false" ] && rm -rf research-tools firmware
-          [ "${{ inputs.include_tools }}" = "false" ] && rm -rf tools
-
-          if [ "${{ inputs.include_watch_faces }}" = "false" ]; then
-            find . -type f \( -iname '*.webp' -o -iname '*.nfp' -o -iname '*.nfc' -o -iname '*.nfpm' \) -delete
-          fi
+          find . -type f \( -iname '*.webp' -o -iname '*.nfp' -o -iname '*.nfc' -o -iname '*.nfpm' \) -delete
           du -sh .
 
-      - name: Comprimir
-        run: zip -r -9 -q repo-seleccion.zip . -x '.git/*'
+      - name: Comprimir código
+        run: zip -r -9 -q codigo-sin-esferas.zip . -x '.git/*'
 
-      - uses: actions/upload-artifact@v4
+      - name: Subir artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: repo-seleccion
-          path: repo-seleccion.zip
+          name: codigo-sin-esferas
+          path: codigo-sin-esferas.zip
           compression-level: 0
