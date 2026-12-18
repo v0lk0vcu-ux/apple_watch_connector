@@ -1,4 +1,4 @@
-name: Build Windows Desktop
+name: Build Windows Desktop (Release)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # Necesario para crear el Release
+  contents: write   # Para crear el Release
 
 jobs:
   build-windows:
@@ -16,48 +16,105 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          cache: true
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Set up Java (JDK 17)
+      - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Python
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
+
+      - name: Set up Flutter 3.47.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.4'
+          channel: 'stable'
+          cache: true
+
+      - name: Set up Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Verify toolchain versions (matches tested combo)
+        shell: pwsh
+        run: |
+          flutter --version
+          dart --version
+          rustc --version
+          cargo --version
+          java -version
+          javac -version
+          python --version
 
       - name: Enable Windows desktop support
         run: flutter config --enable-windows-desktop
 
-      - name: Get Flutter dependencies
-        run: flutter pub get
+      - name: Get Flutter dependencies (lockfile enforced)
         working-directory: apple-watch-companion
+        run: flutter pub get --enforce-lockfile
 
-      - name: Build Windows (Rust + Java + Flutter)
+      - name: Build Windows (Rust HCI broker + Java engine + Flutter)
         run: python tools/build.py windows
 
-      - name: Compress release folder
+      - name: Inspect bundle size breakdown
+        shell: pwsh
         run: |
-          Compress-Archive -Path "apple-watch-companion/build/windows/x64/runner/Release/*" `
-                           -DestinationPath "apple-watch-companion-windows-x64.zip"
+          $bundle = "apple-watch-companion\build\windows\x64\runner\Release"
+          Write-Host "=== Bundle breakdown by extension ==="
+          Get-ChildItem -Recurse -File $bundle |
+            Group-Object Extension |
+            Sort-Object { ($_.Group | Measure-Object Length -Sum).Sum } -Descending |
+            ForEach-Object {
+              "{0,-10} {1,5} files  {2,8} MB" -f $_.Name, $_.Count,
+                [math]::Round(($_.Group | Measure-Object Length -Sum).Sum/1MB, 2)
+            }
+          $total = (Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum).Sum
+          Write-Host ("Total bundle: {0} MB" -f [math]::Round($total/1MB, 2))
 
-      - name: Upload artifact (opcional, para inspección)
+      - name: Strip debug symbols (.pdb) to reduce weight
+        shell: pwsh
+        run: |
+          $src = "apple-watch-companion\build\windows\x64\runner\Release"
+          $pdbs = @(Get-ChildItem -Recurse -File $src -Include *.pdb -ErrorAction SilentlyContinue)
+          if ($pdbs.Count -gt 0) {
+            $before = (Get-ChildItem -Recurse -File $src | Measure-Object Length -Sum).Sum
+            $pdbs | Remove-Item -Force
+            $after = (Get-ChildItem -Recurse -File $src | Measure-Object Length -Sum).Sum
+            Write-Host ("Removed {0} PDB files, saved {1} MB" -f $pdbs.Count, [math]::Round(($before-$after)/1MB,2))
+          } else {
+            Write-Host "No PDB files found (release build is already clean)"
+          }
+
+      - name: Compress with maximum Deflate (7-Zip)
+        shell: pwsh
+        run: |
+          $src = "apple-watch-companion\build\windows\x64\runner\Release"
+          $out = "apple-watch-companion-windows-x64.zip"
+          if (Test-Path $out) { Remove-Item $out -Force }
+          Write-Host "Compressing with 7-Zip (Deflate max settings)..."
+          7z a -tzip -mx=9 -mm=Deflate -mfb=258 -mpass=15 $out "$src\*" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z failed"; exit 1 }
+          $size = (Get-Item $out).Length
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
+          Write-Host ("ZIP size:   {0} MB" -f [math]::Round($size/1MB, 2))
+          Write-Host ("SHA256:     {0}" -f $hash)
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: apple-watch-companion-windows
           path: apple-watch-companion-windows-x64.zip
+          compression-level: 0   # Ya está comprimido, no re-comprimir
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
