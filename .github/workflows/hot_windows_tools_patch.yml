@@ -1,0 +1,48 @@
+name: Patch - Windows Launcher Tools
+
+on:
+  workflow_dispatch:   # Solo manual, no se dispara en cada push
+
+permissions:
+  contents: read
+
+jobs:
+  package-tools:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tools folder
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "tools")) {
+            Write-Error "tools/ directory not found in repository"
+            exit 1
+          }
+          Write-Host "Contents of tools/:"
+          Get-ChildItem -Recurse -File "tools" | ForEach-Object {
+            "{0,10}  {1}" -f $_.Length, $_.FullName.Substring((Get-Location).Path.Length + 1)
+          }
+
+      - name: Package tools into ZIP
+        shell: pwsh
+        run: |
+          $out = "apple-watch-companion-tools.zip"
+          if (Test-Path $out) { Remove-Item $out -Force }
+          # -mx=9 porque son scripts de texto pequeños: comprime bien y rápido
+          7z a -tzip -mx=9 $out "tools" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z failed"; exit 1 }
+          $size = (Get-Item $out).Length
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
+          Write-Host ("ZIP:     {0} KB" -f [math]::Round($size/1KB, 2))
+          Write-Host ("SHA256:  {0}" -f $hash)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-launcher-tools
+          path: apple-watch-companion-tools.zip
+          compression-level: 0   # Ya está comprimido
+          retention-days: 30
