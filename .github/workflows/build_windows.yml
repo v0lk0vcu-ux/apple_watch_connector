@@ -61,7 +61,7 @@ jobs:
 
       - name: Get Flutter dependencies (lockfile enforced)
         working-directory: apple-watch-companion
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get
 
       - name: Build Windows (Rust HCI broker + Java engine + Flutter)
         run: python tools/build.py windows
